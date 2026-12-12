@@ -11,8 +11,12 @@
 #include <stdio.h>
 #include <string.h>
 
-FileSystemFAT :: FileSystemFAT(Partition *p) : FileSystem(p)
+static const uint8_t NO_VOLUME = 0xFF; // driveIndex of a file system without a volume slot
+
+FileSystemFAT :: FileSystemFAT(Partition *p) : FileSystem(p), openFiles(4, NULL), openDirs(2, NULL)
 {
+    driveIndex = NO_VOLUME;
+    prefix[0] = 0;
     uint8_t drv = ChanFATManager :: getManager() -> addDrive(p);
     memset(&fatfs, 0, sizeof(FATFS));
 
@@ -22,14 +26,38 @@ FileSystemFAT :: FileSystemFAT(Partition *p) : FileSystem(p)
     }
 }
 
+bool FileSystemFAT :: detach_handles(void)
+{
+    bool none = (openFiles.get_elements() == 0) && (openDirs.get_elements() == 0);
+    while (openFiles.get_elements() > 0) {
+        FileFAT *f = openFiles[0];
+        f->owner = NULL;
+        f->invalidate();
+        openFiles.remove(f);
+    }
+    while (openDirs.get_elements() > 0) {
+        DirectoryFAT *d = openDirs[0];
+        d->owner = NULL;
+        d->fs = NULL;
+        openDirs.remove(d);
+    }
+    return none;
+}
+
 FileSystemFAT :: ~FileSystemFAT()
 {
-    f_unmount(prefix);
-    ChanFATManager :: getManager() -> removeDrive(driveIndex);
+    detach_handles();
+    if (driveIndex != NO_VOLUME) {
+        f_unmount(prefix);
+        ChanFATManager :: getManager() -> removeDrive(driveIndex);
+    }
 }
 
 bool    FileSystemFAT :: init(void)
 {
+    if (driveIndex == NO_VOLUME) {
+        return false; // all volumes are taken; an empty prefix would mount volume 0
+    }
     FRESULT fres = f_mount(&fatfs, prefix, 1);
     return (fres == FR_OK);
 }
@@ -46,6 +74,18 @@ FRESULT FileSystemFAT :: get_free (uint32_t *e, uint32_t *cs)
     }
     return fres;
 #endif
+}
+
+// The data clusters of the volume: FatFs numbers them from 2 to n_fatent - 1.
+FRESULT FileSystemFAT :: get_total (uint32_t *e, uint32_t *cs)
+{
+    *e = fatfs.n_fatent - 2;
+#if FF_MAX_SS != FF_MIN_SS
+    *cs = fatfs.ssize * fatfs.csize;
+#else
+    *cs = FF_MAX_SS * fatfs.csize;
+#endif
+    return FR_OK;
 }
 
 bool    FileSystemFAT :: is_writable()
@@ -107,6 +147,9 @@ FRESULT FileSystemFAT :: dir_create(const TCHAR *path)
 FRESULT FileSystemFAT :: format(const char *name)
 {
 #if FF_USE_MKFS
+    if (driveIndex == NO_VOLUME) {
+        return FR_NOT_ENABLED; // an empty prefix would format volume 0
+    }
     MKFS_PARM param;
     param.fmt = FM_SFD | FM_ANY;
     param.n_fat = 1;
@@ -164,6 +207,44 @@ FRESULT FileSystemFAT :: file_delete(const TCHAR *path)
 #endif
 }
 
+FRESULT FileSystemFAT :: file_attrib(const TCHAR *path, uint8_t attrib, uint8_t mask)
+{
+#if	(FF_FS_MINIMIZE >= 1) || (FF_USE_CHMOD == 0)
+	return FR_NOT_ENABLED;
+#else
+    mstring prefixedPath(prefix);
+    prefixedPath += path;
+    return f_chmod(prefixedPath.c_str(), attrib, mask);
+#endif
+}
+
+FileFAT :: FileFAT(FileSystemFAT *fs) : File(fs), owner(fs)
+{
+    fs->openFiles.append(this);
+}
+
+FileFAT :: ~FileFAT()
+{
+    if (owner) {
+        owner->openFiles.remove(this);
+    }
+}
+
+DirectoryFAT :: DirectoryFAT(FileSystemFAT *fs) : fs(fs), owner(fs)
+{
+    fatdir = new DIR;
+    fs->openDirs.append(this);
+}
+
+DirectoryFAT :: ~DirectoryFAT()
+{
+    if (owner) {
+        f_closedir(fatdir);
+        owner->openDirs.remove(this);
+    }
+    delete fatdir;
+}
+
 FRESULT FileFAT :: read(void *buffer, uint32_t len, uint32_t *transferred)
 {
     if (!get_file_system()) {
@@ -210,7 +291,10 @@ FRESULT FileFAT :: sync(void)
 
 FRESULT FileFAT :: close(void)
 {
-    FRESULT res = f_close(getFIL());
+    FRESULT res = FR_NO_FILESYSTEM;
+    if (owner) {
+        res = f_close(getFIL());
+    }
     delete this;
     return res;
 }

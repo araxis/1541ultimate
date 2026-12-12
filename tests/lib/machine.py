@@ -53,9 +53,9 @@ after the behaviour a machine gains from it rather than after a date, and the
 machine kinds that do not have it yet. A fix every machine has is not in the
 table at all. A check declares what it depends on in one line:
 
-    LABEL = "a Telnet session survives a screen it cannot drain"
+    LABEL = "every character of a typed argument reaches the monitor"
     if device.machine.skip_without_fix(
-            machine.TELNET_SEND_TOLERATES_SLOW_PEER, LABEL):
+            machine.KEY_INJECTION_LOSES_NO_CHARACTER, LABEL):
         return
     with check(LABEL):
         ...
@@ -68,8 +68,8 @@ the same fix.
 
 To find out whether a backport has arrived, run with the fix assumed present:
 
-    E2E_ASSUME_FIX=monitor-d-key-reserved      one fix, or a list of them
-    E2E_ASSUME_FIX=all                         every fix in the table
+    E2E_ASSUME_FIX=key-injection-loses-no-character  one fix, or a list of them
+    E2E_ASSUME_FIX=all                              every fix in the table
 
 `run-tests --assume-fix NAME` sets that variable for the suites it starts. The
 tagged checks then run on the machine that was skipping them and either pass,
@@ -139,32 +139,6 @@ def _fix(name: str, behaviour: str, lacking: tuple[str, ...]) -> str:
     FIXES[name] = Fix(name=name, behaviour=behaviour, lacking=lacking)
     return name
 
-# What tests/e2e/network/telnet_sustained_input_test.py asserts, and an
-# outstanding defect rather than a lagging release: GideonZ/1541ultimate#820.
-# A screen that repaints on every keystroke outruns a slow link, SO_SNDTIMEO
-# expires, and SocketStream::transmit treats the resulting EAGAIN as fatal and
-# closes the session. Listed against the Ultimate II+ because that is the
-# machine on WiFi here, where the check measures something: it failed about 25
-# times across a soak with no passes. A wired machine drains faster than the
-# suite can send and passes without exercising the path, which is why the entry
-# does not list the others. Delete this entry when #820 is fixed and the check
-# runs again everywhere.
-TELNET_SEND_TOLERATES_SLOW_PEER = _fix(
-    "telnet-send-tolerates-slow-peer",
-    "a Telnet session survives a screen repainting faster than the link "
-    "drains, rather than being closed when the send buffer stays full",
-    (U2,))
-
-# The bench Ultimate II+L's flashed 3.15 predates this tree's monitor rework:
-# its help page names "Open monitor", "Close monitor" and "Leave edit" where
-# this one names "Back a level", "Copy/Paste" and "Follow/Return". Goes when
-# that machine is reflashed from this tree.
-MONITOR_EXIT_AND_BACK_KEYS = _fix(
-    "monitor-exit-and-back-keys",
-    "the machine code monitor offers the Back action and the layer model that "
-    "tests/e2e/monitor/monitor_test.py drives",
-    (U2,))
-
 # What tests/e2e/network/ident_service_switch_test.py asserts: turning the
 # ident service on makes it answer within a few seconds, live, without a
 # restart. Measured on the bench u2 running 3.15: the switch is accepted and
@@ -175,21 +149,62 @@ IDENT_SWITCHES_LIVE = _fix(
     "firmware restart",
     (U2,))
 
+# Measured with the argument sweep of tests/e2e/monitor/monitor_test.py, which
+# types a command argument character by character and reads the field back
+# with nothing re-sent, and an outstanding defect rather than a lagging
+# release. On u2@c64u a character goes missing a few times in a thousand: 2
+# losses in 89 arguments, about 445 keys, driving the monitor's Jump prompt
+# through the ordinary send path, one in 'ABCD' and one in '1010'. Neither is
+# a repeated key, so RestBackend._runs_without_a_repeat does not cover it, and
+# tests/lib/pacing.py records a sweep from 30ms to 100ms a key that does not
+# move the rate, so it is not the harness paying too little for a key either.
+# The sweep types 39 arguments a run, so at that rate it fails there more
+# often than it passes, and it is the one check in the suite that re-sends
+# nothing by design. Every other check reaches its arguments through
+# type_into_prompt's retype, which absorbs the same loss.
+#
+# Listed against the Ultimate II+ because the keys of a cartridge target
+# cross the computer's keyboard matrix; a machine that serves machine:input
+# itself has no matrix in the path and loses nothing.
+KEY_INJECTION_LOSES_NO_CHARACTER = _fix(
+    "key-injection-loses-no-character",
+    "every character of an injected command argument reaches the monitor, so "
+    "a sweep that re-sends nothing can measure the input path",
+    (U2,))
+
+# What the #879 regression block of tests/e2e/api/input_test.py asserts, and
+# a lagging release rather than an open defect: c72a9cd2 "Stop REST fire2/fire3
+# leaking onto the other joystick port (#880)" is in master and the u64 passes
+# the block, while the C64 Ultimate lineage has not taken it. The joystick lines
+# belong to whichever machine serves the input route, so a cartridge target
+# reports the host's gap; tag the block with the input machine, not the device
+# under test. Delete this entry once the C64 Ultimate carries the commit.
+JOYSTICK_EXTRA_BUTTONS_STAY_ON_THEIR_PORT = _fix(
+    "joystick-extra-buttons-stay-on-their-port",
+    "a REST fire2 or fire3 press reaches only the POT lines of the port it names, leaving the other port's buttons released",
+    (C64U,))
+
+# The same commit, c72a9cd2 (#880), also made a tap and a release of one input
+# in a single machine:input batch end released, which is the order the batch
+# gives them. Like the entry above it is served by the input machine, and the
+# C64 Ultimate lineage leaves the input held. Delete with the entry above.
+JOYSTICK_RELEASE_AFTER_TAP_IN_ONE_BATCH_WINS = _fix(
+    "joystick-release-after-tap-in-one-batch-wins",
+    "a tap followed by a release of the same joystick input in one batch leaves that input released",
+    (C64U,))
+
+# The REST mouse events of faff2fa5, which arrived with #914, and which the
+# mouse scenario of tests/e2e/api/input_test.py asserts. The machine:input route
+# of the C64 Ultimate lineage answers with no mouse state at all, so the first
+# check of the scenario fails and every later one would too. Served by the input
+# machine, like the two entries above. Delete once the C64 Ultimate carries it.
+REST_MOUSE_INPUT = _fix(
+    "rest-mouse-input",
+    "machine:input accepts mouse events and reports the mouse's state",
+    (C64U,))
+
 # UCI_COMPLETES_AN_REU_COMMAND (issue #740) is closed: measured on an
 # Ultimate II+L on c8b7551a, uci_targets_test passes all 37 checks ungated.
-
-# The one entry where the machine is behind the tree rather than beside it.
-# This branch's monitor has no Debug mode: "Dbg" appears nowhere in
-# software/monitor/, and the key is reserved so that pressing D changes
-# nothing. The Ultimate II+L on this bench runs a flashed 3.15 that still has
-# it, and answers D by putting "Dbg" in the monitor header. Both report
-# firmware 3.15, so the version cannot tell them apart; only the behaviour can.
-# Reflashing that machine from this tree closes the gap and the entry goes.
-MONITOR_D_KEY_RESERVED = _fix(
-    "monitor-d-key-reserved",
-    "the monitor reserves D for a future Debug mode and opens nothing with "
-    "it, rather than entering the Debug mode this branch removed",
-    (U2,))
 
 # What the "confirming ... preserves its value and all other fields" checks in
 # tests/e2e/io/c64/assembly64_test.py assert, and the behaviour
@@ -248,31 +263,52 @@ MEMORY_API_REJECTS_INVALID_ADDRESS = _fix(
     "hexadecimal, rather than parsing it as $0000 and acting there",
     (C64U, U2))
 
-# What tests/e2e/io/c64/c64gs_cartridge_test.py asserts. The fix is in the
-# cartridge logic of the FPGA image, not in the application. The Ultimate 64
-# images ship prebuilt in external/, so an Ultimate 64 lacks it until they are
-# rebuilt. Measured there only, with locally built cores that differ in that
-# one change. The Ultimate II family's images are built from fpga/ with the
-# firmware, and the C64 Ultimate's image comes from another tree; both are
-# listed so the suite cannot fail a routine run before they are measured.
-# Delete a kind once `--assume-fix` passes on it.
-C64GS_BANK_FROM_ADDRESS = _fix(
-    "c64gs-bank-from-address",
-    "a C64 Game System cartridge selects the bank named by the address of an "
-    "IO1 read or write, rather than the byte on the data bus",
-    (U64, U2, C64U))
+# GideonZ/1541ultimate#978, in the C64::dma_transfer_frozen every target shares.
+FROZEN_SCREEN_DMA = _fix(
+    "frozen-screen-dma",
+    "REST readmem and writemem of $0400-$07FF reach the C64's own screen while "
+    "the menu has the machine frozen, not the screen the menu draws",
+    (C64U,))
 
-# What the bit 6 check in tests/e2e/io/c64/comal80_cartridge_test.py asserts.
-# The fix is in the cartridge logic of the FPGA image, not in the application.
-# The Ultimate 64 images ship prebuilt in external/, so an Ultimate 64 lacks it
-# until they are rebuilt. The Ultimate II family's images are built from fpga/
-# with the firmware, and the C64 Ultimate's image comes from another tree; both
-# are listed so the check cannot fail a routine run before they are measured.
-# Delete a kind once `--assume-fix` passes on it.
-COMAL80_CARTRIDGE_OFF_BIT = _fix(
-    "comal80-cartridge-off-bit",
-    "a $DE00 write with bit 6 set switches a COMAL 80 cartridge off, rather "
-    "than leaving it mapped",
+# Also #978: machine:pause and machine:resume leave a machine the menu holds
+# stopped, in the C64_Subsys every target shares.
+FROZEN_PAUSE_RESUME = _fix(
+    "frozen-pause-resume",
+    "machine:pause and machine:resume do nothing while the on-device menu holds "
+    "the machine, rather than running the 6510 under the menu",
+    (C64U,))
+
+# The rest of #978: Save C64 Memory saves what each machine can reach (RAM on
+# an Ultimate 64, the CPU view on a cartridge), and it, REST readmem and the
+# monitor agree while frozen. The cartridge half is in shared c64.cc.
+MEMORY_VIEWS_AGREE = _fix(
+    "memory-views-agree",
+    "Save C64 Memory is offered, and it, REST readmem and the machine code "
+    "monitor show the same bytes with the menu open or closed",
+    (C64U,))
+
+# What the palette-stream scenario in tests/e2e/io/command_interface/uci_targets_test.py
+# asserts (#850, #871). The C64 Ultimate's release firmware predates it. A
+# machine missing from `lacking` that refuses `palette` on video:start fails
+# the scenario rather than skipping it, so a regression cannot pass as "not
+# offered here".
+VIC_PALETTE_STREAM = _fix(
+    "vic-palette-stream",
+    "video:start takes palette=0 or 1, and a stream started with palette=1 "
+    "carries the runtime palette as packets beside the video",
+    (C64U,))
+
+# What tests/e2e/io/c64/magicdesk_plus_cartridge_test.py asserts. Magic Desk
+# Plus is new cartridge logic in the FPGA image rather than a fix in the
+# application, so no shipped image has it: the Ultimate 64 and C64 Ultimate
+# images are prebuilt in external/ and come from another tree, and an Ultimate
+# II+ has it only once fpga/ is rebuilt from this branch. All three kinds are
+# listed so the suite cannot fail a routine run on a machine that cannot have
+# the mapper. Delete a kind once `--assume-fix` passes on it.
+MAGIC_DESK_PLUS_MAPPER = _fix(
+    "magic-desk-plus-mapper",
+    "a Magic Desk Plus cartridge banks with seven bits at $DE00 and serves its "
+    "store through the $DF00 window, rather than behaving as a plain Magic Desk",
     (U64, U2, C64U))
 
 # Every fix at once, for a sweep that asks whether the lagging line has caught
@@ -449,6 +485,36 @@ class Machine:
         return "F7" if self.kind == C64U else "F3"
 
     @property
+    def settings_key(self) -> str:
+        """The key that opens the settings menu over the file browser.
+
+        F2 on every machine: each keymap of UserInterface::keymapper turns KEY_F2
+        into KEY_CONFIG, the C64 Ultimate's as well as the others'
+        (software/userinterface/userinterface.cc). Asked for here, beside the
+        other function keys, so no caller pins it.
+        """
+        return "F2"
+
+    @property
+    def has_data_streams(self) -> bool:
+        """Whether the machine serves the VIC, audio and debug streams.
+
+        socket_dma.cc builds the stream commands, and the debug register that
+        selects what the debug stream carries, only under `#ifdef U64`, which the
+        C64 Ultimate is built with as well. A cartridge leaves them unanswered.
+        """
+        return self.kind != U2
+
+    @property
+    def reaches_ram_under_rom(self) -> bool:
+        """Whether its DMA can read the C64 RAM that BASIC, I/O and KERNAL cover.
+
+        An Ultimate 64 reads RAM directly. A cartridge reaches memory through the
+        6510's own $01 mapping, so it sees the ROMs where the CPU sees them.
+        """
+        return self.kind != U2
+
+    @property
     def described(self) -> str:
         """The machine and its firmware, for a reason someone has to act on."""
         return f"{self.product} {self.firmware}".strip()
@@ -465,6 +531,15 @@ class Machine:
             return True
         return (ASSUME_ALL in _assumed or name in _assumed
                 or self.kind not in entry.lacking)
+
+    def lacks_fix(self, name: str) -> bool:
+        """Whether a check has to leave out what `name` fixes, for one that narrows instead of skipping.
+
+        Tags the next check, as skip_without_fix does, when the fix is only assumed.
+        """
+        if self.assumed_fix(name):
+            note_assumed_fix(name, self.kind)
+        return not self.has_fix(name)
 
     def missing_fix(self, name: str) -> str | None:
         """Why a check tagged `name` cannot run here, or None when it can."""
@@ -489,7 +564,7 @@ class Machine:
         The one line a tagged check needs, and the caller returns on True:
 
             if device.machine.skip_without_fix(
-                    machine.MONITOR_D_KEY_RESERVED, LABEL):
+                    machine.KEY_INJECTION_LOSES_NO_CHARACTER, LABEL):
                 return
             with check(LABEL):
                 ...

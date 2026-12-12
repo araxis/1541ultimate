@@ -2,6 +2,8 @@
 #define C64_H
 
 #include <stdio.h>
+#include "FreeRTOS.h"
+#include "semphr.h"
 #include "host.h"
 #include "integer.h"
 #include "keyboard.h"
@@ -66,11 +68,15 @@
 #define C64_PHI2_EDGE_RECOVER   *((volatile uint8_t *)(C64_CARTREGS_BASE + 0xC))
 #define C64_SERVE_CONTROL       *((volatile uint8_t *)(C64_CARTREGS_BASE + 0xD))
 #define C64_SAMPLER_ENABLE      *((volatile uint8_t *)(C64_CARTREGS_BASE + 0xE))
+#define C64_CART_FEATURES       *((volatile uint8_t *)(C64_CARTREGS_BASE + 0xF)) // read only; 0 on older images
+
+#define CART_FEATURE_MDPLUS     0x01 // the cartridge logic has the Magic Desk Plus mapper
 
 #define C64_MODE_ULTIMAX   0x02
 #define C64_MODE_RESET     0x04
 #define C64_MODE_UNRESET   0x08
 #define C64_MODE_NMI       0x10
+
 
 #define SERVE_WHILE_STOPPED 0x01
 
@@ -142,6 +148,7 @@
 
 #define CART_TYPE_PAGEFOX     0x10
 #define CART_TYPE_EASY_FLASH  0x11 // ?
+#define CART_TYPE_MDPLUS      0x12 // Magic Desk Plus. Variant 0: 8K EEPROM, 1: 32K
 
 #define CART_TYPE_FINAL12     0x18
 #define CART_TYPE_FC3         0x19 // 0: 64K, 1: 256K
@@ -284,7 +291,7 @@ class C64 : public GenericHost, ConfigurableObject
     uint8_t *char_set; //[CHARSET_SIZE];
     uint8_t vic_backup[NUM_VICREGS];
     uint32_t ram_backup[BACKUP_SIZE/4];
-    uint32_t screen_backup[COLOR_SIZE/4]; // only used now for vic state write
+    uint32_t screen_backup[COLOR_SIZE/4]; // $0400-$07FF while frozen
     uint32_t color_backup[COLOR_SIZE/4];
     uint8_t cia_backup[8];
     uint8_t stop_mode;
@@ -303,6 +310,34 @@ class C64 : public GenericHost, ConfigurableObject
 
     void setup_config_menu();
     bool isFrozen;
+    SemaphoreHandle_t ownershipLock;
+    // Set once freeze() has taken the program's I/O state and set the CIA up
+    // for the cartridge, cleared before unfreeze() puts that state back. The
+    // keyboard is scanned from a timer on a cartridge (Keyboard_C64), so the
+    // window in which it may touch CIA1 has to be explicit.
+    bool keyboardScanAllowed;
+    // Non-zero while dma_transfer_frozen() has put the machine back in the
+    // program's own mode to reach memory the freezer's Ultimax cart hides.
+    // The keyboard scan reads the CIA through the cartridge port, and in that
+    // window a program that banked I/O out ($01=$30/$34) has RAM there instead;
+    // the scan then reads "no key" mid-tap and delivers the key twice.
+    volatile int dmaModeWindow;
+    // When set, resume() leaves the cartridge NMI asserted (C64_MODE_NMI) as it
+    // un-stops the CPU instead of clearing C64_MODE, so a debug launch NMI raised
+    // while the CPU was stopped survives the un-stop and is taken by the 6510.
+    bool nmi_on_resume;
+    // 6510 port as the running program had it, read by an NMI stub before
+    // the freeze halts the CPU. The FPGA 6510 does not write its port
+    // through to RAM, so a DMA read of $0001 cannot supply this.
+    bool cpu_port_captured;
+    uint8_t captured_cpu_port;
+    uint8_t captured_cpu_ddr;
+    // Set once the host has proved it does not deliver the cartridge NMI, after
+    // enough consecutive misses that a single interrupt-masked program cannot
+    // account for them.
+    bool cpu_port_capture_unavailable;
+    uint8_t cpu_port_capture_failures;
+    static const uint8_t CPU_PORT_CAPTURE_MAX_FAILURES = 3;
     void determine_d012(void);
     void goUltimax(void);
     void backup_io(void);
@@ -317,8 +352,10 @@ class C64 : public GenericHost, ConfigurableObject
     static void hard_stop(void);
     void resume(void);
     void freeze(void);
+    void freeze_locked(void);
+    void unfreeze_locked(void);
     void measure_timing(uint8_t *buffer);
-    virtual void get_all_memory(uint8_t *) { /* NOT YET IMPLEMENTED */ };
+    virtual void get_all_memory(uint8_t *);
     virtual void clear_ram(void) { /* NOT YET IMPLEMENTED */ };
     static uint8_t get_exrom_game(void) {
         return (C64_CLOCK_DETECT & 0x0C) >> 2;
@@ -353,12 +390,61 @@ public:
     
     /* Generic Host */
     void take_ownership(HostClient *client) {
+    	lock_ownership();
     	this->client = client;
     	freeze();
+    	unlock_ownership();
+    }
+    // Runs a short stub on the live 6510 through the NMI vector to read
+    // $00/$01, then restores everything it touched. Returns false when the
+    // stub did not run, which is the case on a host that does not deliver
+    // the cartridge NMI.
+    bool capture_cpu_port_via_nmi(void);
+    // Drop the sample when the program is about to run: it can rewrite $01.
+    void invalidate_captured_cpu_port(void) { cpu_port_captured = false; }
+    bool get_captured_cpu_port(uint8_t *port, uint8_t *ddr) const {
+        if (!cpu_port_captured) return false;
+        if (port) *port = captured_cpu_port;
+        if (ddr) *ddr = captured_cpu_ddr;
+        return true;
     }
     void release_ownership(void) {
+    	lock_ownership();
     	unfreeze();
     	this->client = 0;
+    	unlock_ownership();
+    }
+
+    // Serialises freeze() and unfreeze() against everything that picks its way to the C64's
+    // memory by isFrozen (REST readmem/writemem) or that undoes a freeze (REST machine:reset).
+    // freeze() sets Ultimax in stop() well before it sets isFrozen, and a DMA that looks in
+    // between copies from a bus with nothing mapped. Recursive, as these nest, and separate
+    // from the subsystem's mutex, which the REST path already holds when it gets here. The
+    // holder runs bounded work under it: the stop, memory copies, and in the file loads and
+    // cartridge starts file I/O, wait_ms() and restoreCart(), which can take about 5 s. It
+    // never waits on the menu task or on anything that takes this lock, so it cannot be part
+    // of a cycle. A REST caller is bounded at 2 s (below); the menu task waits on.
+    //
+    // The REST and UCI side asks with a bound and reports failure, instead of hanging a request
+    // on a holder that is stuck: lock_ownership(ticks) returns false and logs once. The overload
+    // without a bound is for the freeze and unfreeze themselves, which cannot be declined; it
+    // logs once if the holder takes more than 2 s, and keeps waiting.
+    bool lock_ownership(TickType_t ticks) {
+    	if (xSemaphoreTakeRecursive(ownershipLock, ticks) == pdTRUE)
+    		return true;
+    	printf("C64: ownership lock busy for more than %d ms\n", (int)(ticks * portTICK_PERIOD_MS));
+    	return false;
+    }
+    void lock_ownership(void) {
+    	if (xSemaphoreTakeRecursive(ownershipLock, OWNERSHIP_WAIT) == pdTRUE)
+    		return;
+    	printf("C64: ownership lock still held after 2 s, waiting on\n");
+    	while (xSemaphoreTakeRecursive(ownershipLock, OWNERSHIP_WAIT) != pdTRUE)
+    		;
+    }
+    static const TickType_t OWNERSHIP_WAIT = 2000 / portTICK_PERIOD_MS;
+    void unlock_ownership(void) {
+    	xSemaphoreGiveRecursive(ownershipLock);
     }
 
     void checkButton(void);
@@ -371,8 +457,17 @@ public:
     bool exists(void);
     bool is_accessible(void);
     bool is_stopped(void);
-    bool begin_stopped_session(void);
-    void end_stopped_session(bool stopped_it);
+    bool keyboard_scan_allowed(void);
+    bool keyboard_scan_deferred(void);
+
+    // The freezer menu is up, so the machine is held and its I/O has been
+    // reconfigured for the cartridge's own use.
+    bool is_frozen(void) const { return isFrozen; }
+
+    // CIA2 port A as the frozen program left it; its bottom two bits select the
+    // VIC bank. Taken from the backup, not a live $DD00 read: init_io() turns
+    // those pins into inputs (CIA2_DDRA &= 0xFC), after which a read returns the
+    // floating state, measured as bank 0 whatever the program selected.
     uint8_t get_frozen_cia2_porta(void) const { return cia_backup[1]; }
     void set_frozen_cia2_porta(uint8_t value) {
         cia_backup[1] = value;
@@ -398,6 +493,7 @@ public:
     /* C64 specifics */
     void resetConfigInFlash(int page);
     void unfreeze(void);
+    void refreeze(void);
     void start_cartridge(void *def);
     void enable_kernal(uint8_t *rom);
     void set_rom_config(uint8_t idx, const char *fname);
@@ -408,6 +504,22 @@ public:
     virtual uint8_t peek(uint16_t address);
     virtual void poke(uint16_t address, uint8_t value);
     void dma_transfer_frozen(uint16_t offset, uint8_t *buffer, int length, int rw);
+
+    // Atomic stopped-region helpers. Used by the machine code monitor to
+    // bracket multi-byte vector / trampoline installs so the live C64 sees a
+    // single consistent transition. Default forwards to stop()/resume().
+    virtual bool begin_stopped_session(void);
+    // raster=true uses a raster-synced stop/resume (the freeze path's), which the
+    // debugger needs so a freshly armed BRK is reliably observed on release.
+    virtual bool begin_stopped_session(bool raster);
+    virtual void end_stopped_session(bool stopped_it);
+    // Like end_stopped_session(), but un-stops the CPU with the cartridge NMI
+    // asserted so a redirect NMI raised while stopped is actually taken by the
+    // 6510 (plain resume() clears C64_MODE before un-stopping, losing it). Used
+    // by the U2 debug launch; no-op when stopped_it is false.
+    virtual void end_stopped_session_nmi(bool stopped_it);
+    // Waits, at most 25 ms, until a resumed C64 no longer reads as stopped.
+    void wait_for_release(void);
 
     static void clear_cart_definition(cart_def *def) {
         def->custom_addr = 0;
@@ -439,6 +551,17 @@ public:
         return __cart_ram_start;
     }
 
+    // The 256K right above the cartridge RAM, where the FPGA maps the window
+    // of a Magic Desk Plus onto its EEPROM and SRAM (all_carts_v5.vhd).
+    static uint8_t *get_cartridge_store_addr(void) {
+        extern uint8_t __cart_ram_limit[256*1024];
+        return __cart_ram_limit;
+    }
+
+    static bool has_magic_desk_plus(void) {
+        return (C64_CART_FEATURES & CART_FEATURE_MDPLUS) != 0;
+    }
+
     static void get_eeprom_data(uint8_t *buffer);
     static void set_eeprom_data(uint8_t *buffer);
     static bool get_eeprom_dirty(void);
@@ -460,6 +583,7 @@ public:
     friend class U64Machine;  // U64Machine is a derived class that may use internals of C64
     friend class U64Config; // U64 config needs to stop / resume for SID detection
     friend class SoftIECTarget; // UCI target that performs DMA load
+    friend class ControlTarget; // SAVEMEM saves through get_all_memory
 };
 
 // extern C64 *c64;

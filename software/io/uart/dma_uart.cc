@@ -11,6 +11,7 @@
 #include "semphr.h"
 #include "dump_hex.h"
 #include "itu.h"
+#include "net_counters.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -113,11 +114,14 @@ void DmaUART::ModuleCtrl(uint8_t mode)
 
 void DmaUART::ClearRxBuffer(void)
 {
+    portENTER_CRITICAL();
+    NotifyLoss();
     // uart->ictrl = DMAUART_RxIRQ_DIS | DMAUART_TxIRQ_DIS |DMAUART_BufReq_DIS; // disable interrupts
     uart->flowctrl = uart->flowctrl | DMAUART_RESET; // reset pulse; will also disable interrupts
     xQueueGenericReset(rx_bufs, pdFALSE);
     uart->flowctrl = uart->flowctrl | DMAUART_RESET; // reset pulse; will also disable interrupts
     cmd_buffer_reset(packets);
+    portEXIT_CRITICAL();
 }
 
 int DmaUART::Read(uint8_t *buffer, int bufsize)
@@ -149,19 +153,32 @@ void hex(uint8_t h);
 uint8_t DmaUART::DmaUartInterrupt(void *context)
 {
     DmaUART *u = (DmaUART *) context;
-    uint8_t uart_intr_status = 0;
+    uint8_t uart_status, uart_intr_status = 0;
 
     BaseType_t HPTaskAwoken = pdFALSE;
+    bool loss_reported = false;
     // ioWrite8(UART_DATA, '[');
 
     while (1) {
         // The `continue statement` may cause the interrupt to loop infinitely
         // we exit the interrupt here
-        uart_intr_status = u->uart->status & (DMAUART_RxInterrupt | DMAUART_TxInterrupt | DMAUART_BufInterrupt);
+        uart_status = u->uart->status;
+        if (!loss_reported && (uart_status & DMAUART_Overflow)) {
+            if (u->loss_callback) u->loss_callback();
+            loss_reported = true;
+        }
+        uart_intr_status = uart_status & (DMAUART_RxInterrupt | DMAUART_TxInterrupt | DMAUART_BufInterrupt);
         
         //Exit form while loop
         if (uart_intr_status == 0) {
             break;
+        }
+
+        // The receiver found its FIFO full. The bit is sticky: count it and clear it (bit 3 of the
+        // interrupt control register clears it and leaves the enables alone, as bit 7 is 0)
+        if (uart_status & DMAUART_Overflow) {
+            net_counters.uart_rx_overflow++;
+            u->uart->ictrl = DMAUART_CLR_OVERFLOW;
         }
 
         // Let's see if we can enable the receiver.
@@ -187,7 +204,10 @@ uint8_t DmaUART::DmaUartInterrupt(void *context)
             if (u->current_tx_buf) { // done, free it
                 cmd_buffer_free_isr(u->packets, u->current_tx_buf, &HPTaskAwoken);
                 u->uart->ictrl = DMAUART_BufReq_EN;
-                u->current_tx_buf = NULL;        
+                u->current_tx_buf = NULL;
+                if (u->isr_tx_free_callback) {
+                    u->isr_tx_free_callback(u->packets, &HPTaskAwoken);
+                }
             } else if (cmd_buffer_get_tx_isr(u->packets, &(u->current_tx_buf), &HPTaskAwoken) == pdTRUE) {
                 u->uart->tx_addr = u->current_tx_buf->data; // how about pbufs?
                 u->uart->length  = (uint16_t)u->current_tx_buf->size;
@@ -210,14 +230,20 @@ uint8_t DmaUART::DmaUartInterrupt(void *context)
 
             if (xQueueReceiveFromISR(u->rx_bufs, &rxb, &HPTaskAwoken) == pdTRUE) {
                 // hex(rxb->bufnr);
-                rxb->size = u->uart->length;
+                uint16_t length = u->uart->length;
+                rxb->size = length;
+                if (length > CMD_BUF_SIZE) {
+                    net_counters.uart_rx_long++;
+                }
 
                 if (u->isr_rx_callback(u->packets, rxb, &HPTaskAwoken) != pdTRUE) {
+                    if (u->loss_callback) u->loss_callback();
                     // Packet could not be queued, so we need to drop it, But now it's free again
                     cmd_buffer_free_isr(u->packets, rxb, &HPTaskAwoken);
                     u->uart->ictrl = DMAUART_BufReq_EN;
                 }
             } else {
+                if (u->loss_callback) u->loss_callback();
                 ioWrite8(UART_DATA, '!');
             }
             u->uart->rx_pop = 1;
@@ -229,12 +255,30 @@ uint8_t DmaUART::DmaUartInterrupt(void *context)
 
 void DmaUART :: SetReceiveCallback(isr_receive_callback_t cb)
 {
+    portENTER_CRITICAL();
+    NotifyLoss();
     isr_rx_callback = cb;
+    portEXIT_CRITICAL();
 }
 
 void DmaUART :: ResetReceiveCallback(void)
 {
+    portENTER_CRITICAL();
+    NotifyLoss();
     isr_rx_callback = cmd_buffer_received_isr;
+    isr_tx_free_callback = NULL;
+    portEXIT_CRITICAL();
+}
+
+void DmaUART::NotifyLoss()
+{
+    if (loss_callback) loss_callback();
+
+}
+
+void DmaUART :: SetTxFreeCallback(isr_tx_free_callback_t cb)
+{
+    isr_tx_free_callback = cb;
 }
 
 
@@ -255,6 +299,16 @@ BaseType_t DmaUART :: SendSlipPacket(const uint8_t *data, int len)
 }
 
 // Send routine without copy
+BaseType_t DmaUART :: TryTransmitPacket(command_buf_t *buf)
+{
+    if (xQueueSend(packets->transmitQueue, &buf, 0) != pdTRUE) {
+        cmd_buffer_free(packets, buf);
+        return pdFALSE;
+    }
+    uart->ictrl = DMAUART_TxIRQ_EN;
+    return pdTRUE;
+}
+
 BaseType_t DmaUART :: TransmitPacket(command_buf_t *buf, uint16_t *ms)
 {
     if (cmd_buffer_transmit(packets, buf) == pdTRUE) {
@@ -299,6 +353,15 @@ BaseType_t DmaUART :: GetBuffer(command_buf_t **buf, TickType_t ticks)
         (*buf)->dropped = 0;
     }
     return ret;
+}
+
+BaseType_t DmaUART :: GetBufferKeeping(command_buf_t **buf, UBaseType_t reserve)
+{
+    // The interrupt only adds to the free queue; two tasks taking at once may dip into the reserve by one
+    if (uxQueueMessagesWaiting(packets->freeTxQueue) <= reserve) {
+        return pdFALSE;
+    }
+    return GetBuffer(buf, 0);
 }
 
 // void DmaUART :: ReEnableBufferIRQ(void)

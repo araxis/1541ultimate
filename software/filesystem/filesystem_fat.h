@@ -12,10 +12,15 @@
 #include "file_system.h"
 #include <ctype.h>
 
+class FileFAT;
+class FileSystemFAT;
+
 class DirectoryFAT : public Directory
 {
 	DIR *fatdir;
 	FileSystem *fs;
+	FileSystemFAT *owner; // NULL once the file system is gone
+	friend class FileSystemFAT;
 
 	void copy_info(FILINFO *fi, FileInfo *inf)
 	{
@@ -29,24 +34,22 @@ class DirectoryFAT : public Directory
 		inf->extension[0] = toupper(inf->extension[0]);
         inf->extension[1] = toupper(inf->extension[1]);
         inf->extension[2] = toupper(inf->extension[2]);
-		if(inf->lfname) {
+		if(inf->lfname && inf->lfsize) {
 			strncpy(inf->lfname, fi->fname, inf->lfsize);
+			inf->lfname[inf->lfsize - 1] = 0; // a longer name is cut, not left unterminated
 		}
 	}
 
 public:
-	DirectoryFAT(FileSystem *fs) {
-		this->fs = fs;
-		fatdir = new DIR;
-	}
-	~DirectoryFAT() {
-		f_closedir(fatdir);
-		delete fatdir;
-    }
+	DirectoryFAT(FileSystemFAT *fs);
+	~DirectoryFAT();
 
     DIR *getDIR(void) { return fatdir; }
 
     FRESULT get_entry(FileInfo &out) {
+    	if (!owner) {
+    		return FR_NO_FILESYSTEM;
+    	}
     	FILINFO inf;
     #if _USE_LFN
     	inf.lfname = out.lfname;
@@ -66,9 +69,11 @@ public:
 class FileFAT : public File
 {
 FIL fatfile;
+    FileSystemFAT *owner;
+    friend class FileSystemFAT;
 public:
-    FileFAT(FileSystem *fs) : File(fs) { }
-    ~FileFAT() { }
+    FileFAT(FileSystemFAT *fs);
+    ~FileFAT();
     FIL *getFIL(void)  { return &fatfile; }
 
     FRESULT close(void);
@@ -85,6 +90,10 @@ class FileSystemFAT : public FileSystem
     FATFS fatfs;
     uint8_t driveIndex;
     char prefix[3];
+    IndexedList<FileFAT *> openFiles;
+    IndexedList<DirectoryFAT *> openDirs;
+    friend class FileFAT;
+    friend class DirectoryFAT;
 
     void copy_info(FILINFO *fi, FileInfo *inf);
 public:
@@ -94,8 +103,10 @@ public:
     static FileSystem *test (Partition *prt);
 
     bool    init(void);              // Initialize file system
+    bool    detach_handles(void);
     FRESULT format(const char *name);// Format!
     FRESULT get_free (uint32_t *e, uint32_t *cs);  // Get number of free sectors on the file system
+    FRESULT get_total(uint32_t *e, uint32_t *cs);  // Get number of clusters on the file system
     bool    is_writable();           // by default a file system is not writable, unless we implement it
     FRESULT sync(void); 			 // by default we can't write, and syncing is thus always successful
 
@@ -107,6 +118,7 @@ public:
     FRESULT file_open(const char *filename, uint8_t flags, File **);  // Opens file (creates file object)
     FRESULT file_rename(const char *old_name, const char *new_name);  // Renames a file
     FRESULT file_delete(const char *path); // deletes a file
+    FRESULT file_attrib(const char *path, uint8_t attrib, uint8_t mask);
 
     bool     needs_sorting() { return true; }
 };
